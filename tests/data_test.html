@@ -1,0 +1,156 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>tFSC data-path tests</title>
+<body style="font:14px/1.5 monospace;background:#111;color:#ddd;padding:16px">
+<pre id="out"></pre>
+<script src="../js/mrc.js"></script>
+<script src="../js/tfsc.js"></script>
+<script src="../js/demo.js"></script>
+<script>
+/* MRC parsing (modes, byte order, axis order, extended header, errors) and FSC-volume handling
+ * (origin detection, odd boxes) checked against analytic expectations. */
+const out = document.getElementById('out');
+let fails = 0;
+const log = (s) => { out.textContent += s + '\n'; };
+const check = (name, ok, extra) => { if (!ok) fails++; log((ok ? 'PASS  ' : 'FAIL  ') + name + (extra ? '  ' + extra : '')); };
+
+function halfBits(v) {           // float16 encoding for small integers / halves only
+  if (v === 0) return 0;
+  const s = v < 0 ? 0x8000 : 0; v = Math.abs(v);
+  let e = Math.floor(Math.log2(v)), m = Math.round((v / Math.pow(2, e) - 1) * 1024);
+  return s | ((e + 15) << 10) | m;
+}
+
+/** Build an MRC buffer. f(x,y,z) gives the value; `axes` = [mapc, mapr, maps]; dims are the x,y,z sizes. */
+function buildMRC({ dims, mode, le = true, axes = [1, 2, 3], f, cell = null, nsymbt = 0, mx = null }) {
+  const [nx, ny, nz] = dims, size = { 0: 1, 1: 2, 2: 4, 6: 2, 12: 2 }[mode];
+  const dimsFile = axes.map((a) => dims[a - 1]);                // file dims follow (mapc, mapr, maps)
+  const n = nx * ny * nz, buf = new ArrayBuffer(1024 + nsymbt + n * size), dv = new DataView(buf);
+  dv.setInt32(0, dimsFile[0], le); dv.setInt32(4, dimsFile[1], le); dv.setInt32(8, dimsFile[2], le); dv.setInt32(12, mode, le);
+  const m = mx || dimsFile[0];
+  dv.setInt32(28, m, le); dv.setInt32(32, dimsFile[1], le); dv.setInt32(36, dimsFile[2], le);
+  const c = cell || [dimsFile[0] * 1.5, dimsFile[1] * 1.5, dimsFile[2] * 1.5];
+  for (let i = 0; i < 3; i++) dv.setFloat32(40 + 4 * i, c[i], le);
+  for (let i = 0; i < 3; i++) dv.setInt32(64 + 4 * i, axes[i], le);
+  dv.setInt32(92, nsymbt, le);
+  dv.setUint8(208, 77); dv.setUint8(209, 65); dv.setUint8(210, 80); dv.setUint8(211, 32);
+  if (le) { dv.setUint8(212, 0x44); dv.setUint8(213, 0x44); } else { dv.setUint8(212, 0x11); dv.setUint8(213, 0x11); }
+  let off = 1024 + nsymbt, idx = 0;
+  const pos = [0, 0, 0];
+  for (let c3 = 0; c3 < dimsFile[2]; c3++) for (let c2 = 0; c2 < dimsFile[1]; c2++) for (let c1 = 0; c1 < dimsFile[0]; c1++) {
+    pos[axes[0] - 1] = c1; pos[axes[1] - 1] = c2; pos[axes[2] - 1] = c3;
+    const v = f(pos[0], pos[1], pos[2]);
+    switch (mode) {
+      case 0: dv.setInt8(off, v); break;
+      case 1: dv.setInt16(off, v, le); break;
+      case 2: dv.setFloat32(off, v, le); break;
+      case 6: dv.setUint16(off, v, le); break;
+      case 12: dv.setUint16(off, halfBits(v), le); break;
+    }
+    off += size; idx++;
+  }
+  return buf;
+}
+
+function voxelsMatch(p, f) {
+  for (let z = 0; z < p.nz; z++) for (let y = 0; y < p.ny; y++) for (let x = 0; x < p.nx; x++) {
+    if (p.data[(z * p.ny + y) * p.nx + x] !== f(x, y, z)) return 'x=' + x + ' y=' + y + ' z=' + z + ' got ' + p.data[(z * p.ny + y) * p.nx + x] + ' want ' + f(x, y, z);
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------------------------- MRC reader
+const f8 = (x, y, z) => ((x * 7 + y * 3 + z * 5) % 100) - 40;            // fits int8, int16 and float16 exactly
+const fU = (x, y, z) => x * 7 + y * 3 + z * 5 + 1000;                      // uint16 range
+for (const [mode, le, f] of [[2, true, f8], [2, false, f8], [1, true, f8], [1, false, f8], [0, true, f8], [6, true, fU], [6, false, fU], [12, true, f8], [12, false, f8]]) {
+  const p = MRC.parse(buildMRC({ dims: [5, 4, 3], mode, le, f }), 't');
+  const bad = voxelsMatch(p, f);
+  check('mode ' + mode + (le ? ' LE' : ' BE') + ' voxel order', !bad && p.nx === 5 && p.ny === 4 && p.nz === 3, bad || '');
+}
+for (const axes of [[1, 3, 2], [2, 1, 3], [2, 3, 1], [3, 1, 2], [3, 2, 1]]) {
+  const p = MRC.parse(buildMRC({ dims: [5, 4, 3], mode: 2, axes, f: f8 }), 't');
+  const bad = voxelsMatch(p, f8);
+  check('axis order ' + axes.join(''), !bad && p.nx === 5 && p.ny === 4 && p.nz === 3, bad || '');
+}
+for (const nsymbt of [80, 82, 1024]) {
+  const p = MRC.parse(buildMRC({ dims: [6, 5, 4], mode: 2, f: f8, nsymbt }), 't');
+  check('extended header ' + nsymbt + ' bytes', !voxelsMatch(p, f8));
+}
+{
+  const p = MRC.parse(buildMRC({ dims: [8, 8, 8], mode: 2, f: f8, cell: [9.6, 9.6, 9.6] }), 't');
+  check('pixel size = cell / mx', Math.abs(p.apix - 1.2) < 1e-5 && p.apixValid, 'apix ' + p.apix);
+  const q = MRC.parse(buildMRC({ dims: [8, 8, 8], mode: 2, f: f8, cell: [0, 0, 0] }), 't');
+  check('missing cell -> apixValid false', !q.apixValid && q.apix === 1);
+  check('statistics', p.stats.min === -40 && p.stats.max === 59 && isFinite(p.stats.std));
+}
+const expectError = (name, fn, re) => { try { fn(); check(name, false, 'no error thrown'); } catch (e) { check(name, re.test(e.message), e.message); } };
+expectError('truncated file', () => MRC.parse(buildMRC({ dims: [6, 5, 4], mode: 2, f: f8 }).slice(0, 1024 + 100), 'x'), /truncated/);
+expectError('tiny file', () => MRC.parse(new ArrayBuffer(100), 'x'), /too small/);
+expectError('garbage header', () => MRC.parse(new ArrayBuffer(4096), 'x'), /invalid header/);
+expectError('text file', () => MRC.parse(new Uint8Array(5000).fill(7).buffer, 'x'), /invalid header/);
+{
+  const b = buildMRC({ dims: [4, 4, 4], mode: 2, f: f8 }); new DataView(b).setInt32(12, 3, true);
+  expectError('complex mode rejected', () => MRC.parse(b, 'x'), /not supported/);
+}
+
+// -------------------------------------------------------------------------- FSC handling (analytic checks)
+/** Isotropic radial FSC: every viewing direction must give the same crossing, at r* = r0 + w*ln((1-c)/c). */
+function radialFsc(N, layout, r0, w) {
+  const d = new Float32Array(N * N * N), c = N >> 1;
+  const k = (i) => (layout === 'corner' ? (i <= c ? i : i - N) : i - c);
+  for (let z = 0; z < N; z++) for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const r = Math.hypot(k(x), k(y), k(z));
+    d[(z * N + y) * N + x] = 1 / (1 + Math.exp((r - r0) / w));
+  }
+  return d;
+}
+(async () => {
+  const cutoff = 0.143, r0 = 20, w = 2, rStar = r0 + w * Math.log((1 - cutoff) / cutoff), sinPhi = 1 - Math.cos(20 * Math.PI / 180);
+  const axes = [[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1], [0.3, -0.5, 0.8], [-0.7, 0.1, 0.2]];
+  for (const [N, layout] of [[64, 'center'], [65, 'center'], [64, 'corner'], [65, 'corner']]) {
+    const vol = radialFsc(N, layout, r0, w), detected = TFSC.detectLayout(vol, N);
+    check('detectLayout N=' + N + ' ' + layout, detected === layout, 'got ' + detected);
+    const bins = await TFSC.buildBins(vol, N, detected, {});
+    const ev = TFSC.makeEvaluator(bins), out = new Float32Array(bins.S);
+    let worst = 0;
+    for (const a of axes) {
+      const n = Math.hypot(...a); ev(a[0] / n, a[1] / n, a[2] / n, sinPhi, out);
+      const r = TFSC.findCrossing(out, 0, bins.S, cutoff, N, 1.5);
+      worst = Math.max(worst, Math.abs(N * 1.5 / r.res - rStar));
+    }
+    check('isotropic crossing N=' + N + ' ' + layout, worst < 0.25, 'max |shell error| ' + worst.toFixed(3) + ' of r* ' + rStar.toFixed(2));
+  }
+  {   // never-crossing and immediately-below curves
+    const flat = new Float32Array(10).fill(0.9), low = new Float32Array(10).fill(0.05), withNaN = Float32Array.from([NaN, NaN, 0.8, 0.6, 0.3, 0.1, 0.05, 0, 0, 0]);
+    check('no crossing -> status 1 at Nyquist', TFSC.findCrossing(flat, 0, 10, 0.143, 20, 1.5).status === 1 && Math.abs(TFSC.findCrossing(flat, 0, 10, 0.143, 20, 1.5).res - 3) < 1e-9);
+    check('below from the start -> status 2', TFSC.findCrossing(low, 0, 10, 0.143, 20, 1.5).status === 2);
+    const c = TFSC.findCrossing(withNaN, 0, 10, 0.143, 20, 1.5);
+    check('NaN shells skipped, interpolated crossing', c.status === 0 && Math.abs(c.shell - (5 + (0.3 - 0.143) / (0.3 - 0.1))) < 1e-6, 'shell ' + c.shell.toFixed(4));
+  }
+  {   // band width from the cone angle
+    const phi = TFSC.phiFromTheta(20) * 180 / Math.PI;
+    check('phi(theta=20deg) = 3.46deg (cryoSPARC: ~3.5)', Math.abs(phi - 3.4575) < 0.01, phi.toFixed(4));
+  }
+  {   // corner layout of the demo FSC gives the same tFSC as the centred layout
+    const n = 64, demo = Demo.make(n, 1.2).fsc.data, corner = new Float32Array(demo.length), h = n >> 1;
+    for (let z = 0; z < n; z++) for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+      corner[(z * n + y) * n + x] = demo[(((z + h) % n) * n + ((y + h) % n)) * n + ((x + h) % n)];
+    }
+    const a = await TFSC.buildBins(demo, n, TFSC.detectLayout(demo, n), {}), b = await TFSC.buildBins(corner, n, TFSC.detectLayout(corner, n), {});
+    check('demo FSC layouts detected', TFSC.detectLayout(demo, n) === 'center' && TFSC.detectLayout(corner, n) === 'corner');
+    const ea = TFSC.makeEvaluator(a), eb = TFSC.makeEvaluator(b), oa = new Float32Array(a.S), ob = new Float32Array(b.S);
+    let worst = 0;
+    for (const ax of [[0.3, -0.2, 0.93], [1, 0, 0], [0, 0, 1], [0.5, 0.5, 0.7]]) {
+      const nn = Math.hypot(...ax); ea(ax[0] / nn, ax[1] / nn, ax[2] / nn, sinPhi, oa); eb(ax[0] / nn, ax[1] / nn, ax[2] / nn, sinPhi, ob);
+      for (let s = 0; s < a.S - 1; s++) {                                                   // last shell holds the Nyquist edge voxels
+        const na = oa[s] !== oa[s], nb = ob[s] !== ob[s];
+        if (na !== nb) worst = Infinity;                                                    // empty in one layout only: real mismatch
+        else if (!na) worst = Math.max(worst, Math.abs(oa[s] - ob[s]));
+      }
+    }
+    check('corner layout == centred layout', worst < 1e-5, 'max curve difference ' + worst.toExponential(2));
+  }
+  log(fails ? '\n' + fails + ' FAILED' : '\nALL PASSED');
+  document.title = fails ? 'FAILED' : 'PASSED';
+})();
+</script>

@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tFSC Viewer</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<div id="app">
+
+  <main id="stage">
+    <canvas id="gl" tabindex="0" aria-label="Density map. Drag to rotate."></canvas>
+    <canvas id="hud"></canvas>
+
+    <section id="readout" aria-live="polite">
+      <div class="ro-label">tFSC at FSC <span id="roCutoff">0.143</span>, this view</div>
+      <div class="ro-hero"><span id="roValue">&mdash;</span><span id="roUnit">&nbsp;&Aring;</span></div>
+      <div id="roNote" class="ro-note" hidden></div>
+      <div class="ro-meter" title="Position of this view between the best and worst viewing direction">
+        <div class="ro-track" id="roTrack"><i id="roMarker"></i></div>
+        <div class="ro-scale"><span id="roBest">best</span><span id="roWorst">worst</span></div>
+      </div>
+      <dl class="ro-facts">
+        <dt>Viewed from</dt><dd id="roDir">&mdash;</dd>
+        <dt>Rank</dt><dd id="roRank">&mdash;</dd>
+        <dt>Median</dt><dd id="roMedian">&mdash;</dd>
+      </dl>
+    </section>
+
+    <div id="empty">
+      <h1>tFSC viewer</h1>
+      <p>Map the toroidal FSC from cryoSPARC Orientation Diagnostics onto viewing directions of your density map.</p>
+      <p class="sub">Choose a <b>density map</b> and the <b>3D FSC volume</b> (.mrc) in the panel, or drop both files here.</p>
+      <button id="demoBtn2" class="primary">Load demo data</button>
+    </div>
+
+    <div id="busy" hidden><div id="busyText">Working&hellip;</div><div class="bar"><i id="busyBar"></i></div></div>
+    <div id="dropOverlay" hidden>Drop .mrc files to load</div>
+    <div id="hint">drag: rotate &middot; shift/right-drag: pan &middot; wheel: zoom &middot; double-click: reset &middot; X Y Z: look down an axis</div>
+  </main>
+
+  <aside id="panel">
+    <header>
+      <h1>tFSC viewer</h1>
+      <p>Toroidal FSC &harr; viewing direction</p>
+    </header>
+
+    <section>
+      <h2>Input</h2>
+      <div class="file-row">
+        <label class="btn" for="mapFile">Density map</label>
+        <input id="mapFile" type="file" accept=".mrc,.map,.ccp4,.mrcs">
+        <span id="mapInfo" class="info">none loaded</span>
+      </div>
+      <div class="file-row">
+        <label class="btn" for="fscFile">3D FSC volume</label>
+        <input id="fscFile" type="file" accept=".mrc,.map,.ccp4">
+        <span id="fscInfo" class="info">none loaded</span>
+      </div>
+      <div id="fileMsg" class="msg" hidden></div>
+      <button id="demoBtn" class="link">Load demo data</button>
+    </section>
+
+    <section>
+      <h2>Density threshold</h2>
+      <div class="row">
+        <input id="level" type="range" min="0" max="1000" value="500" step="1" aria-label="Density threshold">
+        <input id="levelNum" type="number" step="any" aria-label="Threshold value">
+      </div>
+      <canvas id="hist" height="56"></canvas>
+      <div id="histInfo" class="info">&nbsp;</div>
+    </section>
+
+    <section>
+      <h2>tFSC by viewing direction</h2>
+      <div class="atlas-wrap">
+        <canvas id="atlas" height="170"></canvas>
+        <div id="atlasTip" class="tip" hidden></div>
+      </div>
+      <div class="cbar-row">
+        <span id="cbarMin" class="info">&mdash;</span>
+        <div id="cbar" title="Resolution at the FSC cutoff: darker = better, lighter = worse"></div>
+        <span id="cbarMax" class="info">&mdash;</span>
+      </div>
+      <div class="info atlas-help">Click the map to look from that direction. Filled dot: this view. Hollow dot: its opposite (same tFSC).</div>
+      <div class="row buttons">
+        <button id="bestBtn">Best view</button>
+        <button id="worstBtn">Worst view</button>
+        <button id="exportBtn">Export CSV</button>
+      </div>
+    </section>
+
+    <section>
+      <h2>tFSC curve, this view</h2>
+      <div id="legend" class="legend"></div>
+      <div class="curve-wrap">
+        <canvas id="curve" height="200"></canvas>
+        <div id="curveTip" class="tip" hidden></div>
+      </div>
+      <details class="table-view">
+        <summary>Table view</summary>
+        <table><thead><tr><th>Shell</th><th>Res. (&Aring;)</th><th>This view</th><th>Best</th><th>Worst</th></tr></thead><tbody id="tableBody"></tbody></table>
+      </details>
+    </section>
+
+    <section>
+      <h2>tFSC settings</h2>
+      <div class="grid">
+        <label for="cutoff">FSC cutoff</label>
+        <input id="cutoff" type="number" value="0.143" min="0.01" max="0.99" step="0.001">
+        <label for="theta">Cone half-angle &theta; (&deg;)</label>
+        <input id="theta" type="number" value="20" min="2" max="60" step="1">
+        <label>Band half-width &phi;</label>
+        <span id="phiInfo" class="info">3.46&deg;</span>
+        <label for="nDirs">Viewing directions</label>
+        <select id="nDirs"><option value="1536">1536</option><option value="3072" selected>3072</option><option value="6144">6144</option></select>
+        <label for="layout">Fourier origin</label>
+        <select id="layout"><option value="auto" selected>Auto-detect</option><option value="center">Box centre</option><option value="corner">Box corner</option></select>
+        <label for="fscApix">FSC voxel size (&Aring;)</label>
+        <input id="fscApix" type="number" value="1" min="0.05" step="0.001">
+      </div>
+      <div id="settingsInfo" class="info"></div>
+    </section>
+
+    <section>
+      <h2>Display</h2>
+      <div class="grid">
+        <label for="gpu">Graphics processor</label>
+        <select id="gpu" title="Asks the browser which GPU to render on. Changing it restarts the 3D view.">
+          <option value="default">Browser default</option>
+          <option value="high-performance">Dedicated GPU</option>
+          <option value="low-power">Integrated GPU</option>
+        </select>
+      </div>
+      <div id="gpuInfo" class="info gpu-info"></div>
+      <div class="grid">
+        <label for="shellMode">Orientation sphere</label>
+        <select id="shellMode"><option value="0">Off</option><option value="1" selected>Behind the map</option><option value="2">Around the map</option></select>
+        <label for="shellAlpha">Sphere opacity</label>
+        <input id="shellAlpha" type="range" min="0.1" max="1" step="0.05" value="0.5">
+        <label for="proj">Projection</label>
+        <select id="proj"><option value="ortho" selected>Orthographic</option><option value="persp">Perspective</option></select>
+        <label for="surfColor">Surface colour</label>
+        <input id="surfColor" type="color" value="#cfcdc3">
+        <label for="invert">Invert contrast</label>
+        <input id="invert" type="checkbox">
+        <label for="ires">While dragging</label>
+        <select id="ires"><option value="auto" selected>Auto resolution</option><option value="1">Full resolution</option><option value="0.5">Half resolution</option></select>
+        <label for="quality">Surface quality</label>
+        <select id="quality"><option value="1.6">Fast</option><option value="1" selected>Normal</option><option value="0.5">High</option></select>
+      </div>
+      <div class="row buttons">
+        <button id="resetBtn">Reset view</button>
+        <button id="shotBtn">Save PNG</button>
+      </div>
+    </section>
+
+    <footer>
+      Axes are the map's x, y, z. tFSC is averaged from the 3D FSC volume over the Fourier voxels within &plusmn;&phi; of the plane perpendicular to the view axis.
+    </footer>
+  </aside>
+</div>
+
+<script src="js/mrc.js"></script>
+<script src="js/tfsc.js"></script>
+<script src="js/demo.js"></script>
+<script src="js/render.js"></script>
+<script src="js/plots.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>

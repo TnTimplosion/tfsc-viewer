@@ -1,0 +1,56 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>tFSC core test</title>
+<body style="font:14px/1.5 monospace;background:#111;color:#ddd;padding:16px">
+<pre id="out">running...</pre>
+<script src="../js/mrc.js"></script>
+<script src="../js/tfsc.js"></script>
+<script>
+/* Compares the binned JS implementation with exact per-voxel references computed by
+ * tools/tfsc_reference.py (python tools/tfsc_reference.py axes demo/demo_3dfsc.mrc ...). */
+const REF = [
+  [[0.3008, -0.2005, 0.9324], 2.9772],
+  [[1, 0, 0], 4.6679],
+  [[0, 1, 0], 4.8306],
+  [[0, 0, 1], 3.5397],
+  [[0.7, 0.7, 0], 4.8357],
+  [[-0.2, 0.3, 0.1], 5.0134],
+  [[0.93, 0.2, -0.3], 4.7986],
+];
+const log = (s) => { document.getElementById('out').textContent += '\n' + s; };
+(async () => {
+  document.getElementById('out').textContent = '';
+  const buf = await (await fetch('../demo/demo_3dfsc.mrc')).arrayBuffer();
+  const t0 = performance.now();
+  const fsc = MRC.parse(buf, 'demo_3dfsc.mrc');
+  const layout = TFSC.detectLayout(fsc.data, fsc.nx);
+  log('box ' + fsc.nx + ', apix ' + fsc.apix.toFixed(3) + ', layout ' + layout);
+  const bins = await TFSC.buildBins(fsc.data, fsc.nx, layout, {});
+  const t1 = performance.now();
+  log('binning ' + (t1 - t0).toFixed(0) + ' ms');
+  const ev = TFSC.makeEvaluator(bins), out = new Float32Array(bins.S), sinPhi = 1 - Math.cos(20 * Math.PI / 180);
+  log('phi = ' + (TFSC.phiFromTheta(20) * 180 / Math.PI).toFixed(3) + ' deg');
+  let worst = 0;
+  for (const [ax, ref] of REF) {
+    const n = Math.hypot(...ax), a = ax.map((v) => v / n);
+    ev(a[0], a[1], a[2], sinPhi, out);
+    const r = TFSC.findCrossing(out, 0, bins.S, 0.143, fsc.nx, fsc.apix);
+    const err = Math.abs(r.res - ref) / ref * 100;
+    worst = Math.max(worst, err);
+    log('axis ' + a.map((v) => v.toFixed(3)).join(' ') + '  js ' + r.res.toFixed(4) + '  ref ' + ref.toFixed(4) + '  err ' + err.toFixed(2) + '%');
+  }
+  const t2 = performance.now();
+  for (let i = 0; i < 200; i++) ev(0.3, 0.5, 0.8124, sinPhi, out);
+  log('single-axis evaluation: ' + ((performance.now() - t2) / 200).toFixed(3) + ' ms');
+  const axes = TFSC.fibonacciHemisphere(1536);
+  const t3 = performance.now();
+  const curves = await TFSC.computeCurves(bins, axes, sinPhi, {});
+  log('1536 axes: ' + (performance.now() - t3).toFixed(0) + ' ms');
+  const r = TFSC.resolutions(curves, 1536, bins.S, 0.143, fsc.nx, fsc.apix);
+  const sm = TFSC.summarize(r.res);
+  log('best ' + sm.best.toFixed(3) + ' worst ' + sm.worst.toFixed(3) + ' median ' + sm.median.toFixed(3));
+  const ll = TFSC.buildLatLong(axes, r.res, 360, 180);
+  log('latlong built, sample(0,0)=' + ll[90 * 360 + 180].toFixed(3));
+  log(worst < 1.5 ? 'PASS (max error ' + worst.toFixed(2) + '%)' : 'FAIL (max error ' + worst.toFixed(2) + '%)');
+})().catch((e) => log('ERROR ' + e.stack));
+</script>

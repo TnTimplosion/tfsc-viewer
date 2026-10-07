@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>tFSC accuracy test</title>
+<body style="font:14px/1.5 monospace;background:#111;color:#ddd;padding:16px">
+<pre id="out">running...</pre>
+<script src="../js/mrc.js"></script>
+<script src="../js/tfsc.js"></script>
+<script>
+/* Binned JS implementation vs the exact per-voxel reference (tests/ref_table.csv) for all 1536 lattice
+ * directions of demo/demo_3dfsc.mrc. Regenerate the reference with
+ *   python tools/tfsc_reference.py table demo/demo_3dfsc.mrc tests/ref_table.csv
+ * Serve this folder over http (python -m http.server) because the test uses fetch(). */
+const out = document.getElementById('out');
+const log = (s) => { out.textContent += '\n' + s; };
+(async () => {
+  out.textContent = '';
+  const fsc = MRC.parse(await (await fetch('../demo/demo_3dfsc.mrc')).arrayBuffer(), 'demo_3dfsc.mrc');
+  const ref = (await (await fetch('ref_table.csv')).text()).trim().split('\n').slice(1).map((l) => l.split(',').map(Number));
+  const N = fsc.nx, sinPhi = 1 - Math.cos(20 * Math.PI / 180);
+  const bins = await TFSC.buildBins(fsc.data, N, TFSC.detectLayout(fsc.data, N), {});
+  const ev = TFSC.makeEvaluator(bins), tmp = new Float32Array(bins.S), errs = [];
+  let axisMismatch = 0;
+  const lattice = TFSC.fibonacciHemisphere(ref.length);
+  for (let a = 0; a < ref.length; a++) {
+    for (let k = 0; k < 3; k++) if (Math.abs(lattice[3 * a + k] - ref[a][1 + k]) > 2e-5) axisMismatch++;
+    ev(lattice[3 * a], lattice[3 * a + 1], lattice[3 * a + 2], sinPhi, tmp);
+    const r = TFSC.findCrossing(tmp, 0, bins.S, 0.143, N, fsc.apix).res;
+    errs.push(Math.abs(r - ref[a][6]) / ref[a][6] * 100);
+  }
+  const s = Float64Array.from(errs).sort(), q = (p) => s[Math.floor(p * (s.length - 1))];
+  const med = q(0.5), p90 = q(0.9), p99 = q(0.99), max = s[s.length - 1];
+  const p = [0.3008, -0.2005, 0.9324];
+  let best = 0; for (let a = 1; a < ref.length; a++) if (ref[a][6] < ref[best][6]) best = a;
+  const ang = Math.acos(Math.abs(ref[best][1] * p[0] + ref[best][2] * p[1] + ref[best][3] * p[2])) * 180 / Math.PI;
+  const checks = [
+    ['lattice identical to python (Fibonacci hemisphere)', axisMismatch === 0, axisMismatch + ' coordinates differ'],
+    ['median error < 1 %', med < 1, med.toFixed(2) + ' %'],
+    ['90th percentile error < 4 %', p90 < 4, p90.toFixed(2) + ' %'],
+    ['99th percentile error < 10 %', p99 < 10, p99.toFixed(2) + ' % (max ' + max.toFixed(1) + ' %)'],
+    ['best direction is the demo preferred axis (< 2 deg)', ang < 2, ang.toFixed(2) + ' deg'],
+  ];
+  let fails = 0;
+  for (const [name, ok, extra] of checks) { if (!ok) fails++; log((ok ? 'PASS  ' : 'FAIL  ') + name + '  ' + extra); }
+  log(fails ? '\n' + fails + ' FAILED' : '\nALL PASSED');
+  document.title = fails ? 'FAILED' : 'PASSED';
+})().catch((e) => { log('ERROR ' + e.stack); document.title = 'FAILED'; });
+</script>
