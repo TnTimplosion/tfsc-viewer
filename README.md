@@ -93,3 +93,7 @@ python -m http.server 8765
 - `http://localhost:8765/tests/core_test.html`: spot checks and timings.
 
 Regenerate the reference table with `python tools/tfsc_reference.py table demo/demo_3dfsc.mrc tests/ref_table.csv`.
+
+## License
+
+[MIT](LICENSE) © 2026 TnTimplosion

@@ -12,6 +12,12 @@ import re
 root = pathlib.Path(__file__).resolve().parent.parent
 html = (root / 'index.html').read_text(encoding='utf-8')
 
+# The MIT licence asks for its notice in every copy, and this file is meant to be passed around on its own.
+doctype = '<!doctype html>'
+assert html.startswith(doctype), 'index.html must start with ' + doctype
+notice = (root / 'LICENSE').read_text(encoding='utf-8').strip()
+html = doctype + '\n<!--\n' + notice + '\n-->' + html[len(doctype):]
+
 html = re.sub(r'<link rel="stylesheet" href="([^"]+)">',
               lambda m: '<style>\n' + (root / m.group(1)).read_text(encoding='utf-8') + '\n</style>', html)
 html = re.sub(r'<script src="([^"]+)"></script>',
