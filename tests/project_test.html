@@ -1,0 +1,217 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>tFSC projection tests</title>
+<body style="font:14px/1.5 monospace;background:#111;color:#ddd;padding:16px">
+<pre id="out"></pre>
+<script src="../js/mrc.js"></script>
+<script src="../js/tfsc.js"></script>
+<script src="../js/demo.js"></script>
+<script src="../js/project.js"></script>
+<script>
+/* 2D template pipeline: projection geometry against exact sums and analytic positions, the contour mask
+ * against brute force, Fourier filtering / cropping against a direct 2D DFT, and the MRC writer. */
+const out = document.getElementById('out');
+let fails = 0;
+const log = (s) => { out.textContent += s + '\n'; };
+const check = (name, ok, extra) => { if (!ok) fails++; log((ok ? 'PASS  ' : 'FAIL  ') + name + (extra ? '  ' + extra : '')); };
+
+const BG = 0.7;
+/** Box of constant solvent BG plus compact cos^2 bumps [dx, dy, dz (from the centre voxel), radius, height]. */
+function volume(nx, ny, nz, bumps) {
+  const d = new Float32Array(nx * ny * nz).fill(BG);
+  for (const [bx, by, bz, rad, h] of bumps) {
+    for (let z = 0; z < nz; z++) for (let y = 0; y < ny; y++) for (let x = 0; x < nx; x++) {
+      const r = Math.hypot(x - (nx >> 1) - bx, y - (ny >> 1) - by, z - (nz >> 1) - bz);
+      if (r < rad) d[(z * ny + y) * nx + x] += h * Math.cos(Math.PI * r / (2 * rad)) ** 2;
+    }
+  }
+  return { data: d, nx, ny, nz };
+}
+const at = (m, x, y, z) => (x < 0 || y < 0 || z < 0 || x >= m.nx || y >= m.ny || z >= m.nz ? BG : m.data[(z * m.ny + y) * m.nx + x]);
+
+/** Largest difference between a projection and the exact voxel sum; voxel(i, j, t) gives the map index. */
+function sumError(m, img, voxel, longest) {
+  const N = Projection.nativeBox(m.nx, m.ny, m.nz), h = N / 2;
+  let worst = 0, peak = 0;
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    let s = 0;
+    for (let t = -longest; t <= longest; t++) { const [x, y, z] = voxel(i - h, j - h, t); s += at(m, x, y, z) - BG; }
+    worst = Math.max(worst, Math.abs(s - img[j * N + i])); peak = Math.max(peak, Math.abs(s));
+  }
+  return { worst, peak };
+}
+
+function viewFromQuat(w, x, y, z) {
+  const n = Math.hypot(w, x, y, z); w /= n; x /= n; y /= n; z /= n;
+  return [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
+    2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
+    2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)];
+}
+let seed = 12345;
+const rnd = () => { seed = (Math.imul(seed, 1664525) + 1013904223) | 0; return (seed >>> 0) / 4294967296; };
+
+(async () => {
+  // ------------------------------------------------------------------------------ geometry: exact axis views
+  const bumps = [[8, 3, -2, 5, 1], [-6, 7, 4, 4, 0.8], [1, -9, 6, 3, 1.5]];
+  for (const [nx, ny, nz] of [[48, 48, 48], [49, 49, 49], [48, 40, 56]]) {
+    const m = volume(nx, ny, nz, bumps), o = [nx >> 1, ny >> 1, nz >> 1], bg = Projection.background(m.data, nx, ny, nz);
+    const views = [
+      ['down +z', [1, 0, 0, 0, 1, 0, 0, 0, 1], (a, b, t) => [o[0] + a, o[1] + b, o[2] + t]],
+      ['down +x', [0, 1, 0, 0, 0, 1, 1, 0, 0], (a, b, t) => [o[0] + t, o[1] + a, o[2] + b]],
+      ['down +y', [0, 0, 1, 1, 0, 0, 0, 1, 0], (a, b, t) => [o[0] + b, o[1] + t, o[2] + a]],
+      ['down -z', [1, 0, 0, 0, -1, 0, 0, 0, -1], (a, b, t) => [o[0] + a, o[1] - b, o[2] - t]]];
+    for (const [name, R, voxel] of views) {
+      const img = await Projection.project(m.data, nx, ny, nz, Projection.basisFromView(R), { background: bg });
+      const e = sumError(m, img, voxel, 40);
+      check(nx + 'x' + ny + 'x' + nz + ' ' + name + ' equals the voxel sum', e.worst < 1e-4 && e.peak > 1, 'max error ' + e.worst.toExponential(1) + ' (peak ' + e.peak.toFixed(2) + ')');
+    }
+    check(nx + 'x' + ny + 'x' + nz + ' background and even box', Math.abs(bg - BG) < 1e-6 && Projection.nativeBox(nx, ny, nz) % 2 === 0, 'bg ' + bg.toFixed(4));
+  }
+
+  // ------------------------------------------------------------------- geometry: random views, analytic places
+  {
+    const n = 64, points = [[12, 2, -3], [-4, 11, 6], [3, -7, 13]];
+    const singles = points.map((p) => volume(n, n, n, [[p[0], p[1], p[2], 6, 1]]));
+    let worstPos = 0, worstMass = 0, mirrored = 0;
+    for (let k = 0; k < 12; k++) {
+      const R = viewFromQuat(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5, rnd() - 0.5), basis = Projection.basisFromView(R), centres = [];
+      for (let q = 0; q < 3; q++) {
+        const m = singles[q], img = await Projection.project(m.data, n, n, n, basis, { background: BG });
+        let s = 0, sx = 0, sy = 0, mass = 0;
+        for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) { const v = img[j * n + i]; s += v; sx += v * (i - n / 2); sy += v * (j - n / 2); }
+        for (let i = 0; i < m.data.length; i++) mass += m.data[i] - BG;
+        const dot = (a) => a[0] * points[q][0] + a[1] * points[q][1] + a[2] * points[q][2];
+        worstPos = Math.max(worstPos, Math.hypot(sx / s - dot(basis.r), sy / s - dot(basis.u)));
+        worstMass = Math.max(worstMass, Math.abs(s / mass - 1));
+        centres.push([sx / s, sy / s]);
+      }
+      // handedness: the signed area of the projected triangle must follow the 3D triangle seen from the camera
+      const sub = (a, b) => a.map((v, i) => v - b[i]), e1 = sub(points[1], points[0]), e2 = sub(points[2], points[0]);
+      const normal = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+      const want = normal[0] * basis.c[0] + normal[1] * basis.c[1] + normal[2] * basis.c[2];
+      const a = sub(centres[1], centres[0]), b = sub(centres[2], centres[0]);
+      if (Math.abs(want - (a[0] * b[1] - a[1] * b[0])) > 0.03 * Math.hypot(...normal)) mirrored++;
+    }
+    check('12 random views: blob lands at (r.p, u.p)', worstPos < 0.05, 'max offset ' + worstPos.toFixed(4) + ' px');
+    check('12 random views: integrated density conserved', worstMass < 0.01, 'max error ' + (100 * worstMass).toFixed(2) + ' %');
+    check('12 random views: not mirrored', mirrored === 0, mirrored + ' views disagree');
+  }
+  {
+    const flat = new Float32Array(32 * 32 * 32).fill(5), R = viewFromQuat(0.7, 0.2, -0.4, 0.5);
+    const img = await Projection.project(flat, 32, 32, 32, Projection.basisFromView(R), { background: Projection.background(flat, 32, 32, 32) });
+    check('uniform solvent projects to zero', img.every((v) => v === 0));
+    flat[16 * 32 * 32 + 16 * 32 + 16] = NaN;
+    const img2 = await Projection.project(flat, 32, 32, 32, Projection.basisFromView(R), { background: 5 });
+    check('NaN voxels do not poison the image', img2.every((v) => v === v));
+  }
+
+  // ------------------------------------------------------------------------------- contour mask vs brute force
+  {
+    const n = 28, m = volume(n, n, n, [[5, 1, -2, 3, 1], [-6, -3, 4, 2.5, 1], [0, 8, 0, 1.5, 1]]), level = BG + 0.4, margin = 2.3, soft = 3;
+    const mask = await Projection.contourMask(m.data, n, n, n, { level, sign: 1, margin, soft });
+    const env = Projection.envelope(n, n, n), seeds = [];
+    for (let z = 0; z < n; z++) for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+      const rho = Math.hypot((x - env.o[0]) / env.rad[0], (y - env.o[1]) / env.rad[1], (z - env.o[2]) / env.rad[2]);
+      if (m.data[(z * n + y) * n + x] >= level && rho <= 1) seeds.push([x, y, z]);
+    }
+    let worst = 0;
+    for (let z = 0; z < n; z++) for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+      let d = Infinity;
+      for (const s of seeds) d = Math.min(d, Math.hypot(x - s[0], y - s[1], z - s[2]));
+      const w = d <= margin ? 1 : d < margin + soft ? 0.5 * (1 + Math.cos(Math.PI * (d - margin) / soft)) : 0;
+      worst = Math.max(worst, Math.abs(w - Projection.maskAt(mask, x, y, z)));
+    }
+    check('contour mask equals brute-force distance mask', mask.bin === 1 && mask.seeds === seeds.length && worst < 0.003, seeds.length + ' seeds, max error ' + worst.toFixed(4));
+    let threw = '';
+    try { await Projection.contourMask(m.data, n, n, n, { level: 99, sign: 1, margin, soft }); } catch (e) { threw = e.message; }
+    check('contour above all density gives a clear error', /No density passes/.test(threw));
+  }
+  {
+    const n = 300, d = new Float32Array(n * n * n), c = n >> 1;
+    d[(c * n + c) * n + c] = 1;
+    const mask = await Projection.contourMask(d, n, n, n, { level: 0.5, sign: 1, margin: 10, soft: 8 });
+    check('maps above 256 voxels use a binned mask', mask.bin === 2 && Projection.maskAt(mask, c, c, c) === 1 && Projection.maskAt(mask, c + 8, c, c) === 1 &&
+      Projection.maskAt(mask, c + 21, c, c) === 0 && Projection.maskAt(mask, c + 14, c, c) > 0.1 && Projection.maskAt(mask, c + 14, c, c) < 0.9);
+  }
+
+  // ---------------------------------------------------------------------------------- Fourier filter and crop
+  {
+    const N = 20, img = Float32Array.from({ length: N * N }, () => rnd() - 0.3);
+    /** Direct (non-separable) 2D DFT reference for filter + crop. */
+    const reference = (M, fc) => {
+      const kmaxM = (M - 1) >> 1, edge = fc > 0 ? Math.min(3, fc) : 0, G = [];
+      for (let ky = -kmaxM; ky <= kmaxM; ky++) for (let kx = -kmaxM; kx <= kmaxM; kx++) {
+        let gain = 1;
+        if (fc > 0) { const s = (Math.hypot(kx, ky) - (fc - edge / 2)) / edge; gain = s <= 0 ? 1 : s >= 1 ? 0 : 0.5 * (1 + Math.cos(Math.PI * s)); }
+        let re = 0, im = 0;
+        for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) { const p = -2 * Math.PI * (kx * x + ky * y) / N; re += img[y * N + x] * Math.cos(p); im += img[y * N + x] * Math.sin(p); }
+        G.push([kx, ky, gain * re, gain * im]);
+      }
+      return Float32Array.from({ length: M * M }, (_, i) => {
+        const mx = i % M, my = (i / M) | 0;
+        let s = 0;
+        for (const [kx, ky, re, im] of G) { const p = 2 * Math.PI * (kx * mx + ky * my) / M; s += re * Math.cos(p) - im * Math.sin(p); }
+        return s / (N * N);
+      });
+    };
+    for (const [M, fc] of [[20, 4.5], [14, 0], [12, 3], [16, 40], [18, 1]]) {
+      const got = await Projection.filterAndResample(img, N, M, fc), want = reference(M, fc);
+      let worst = 0, peak = 0;
+      for (let i = 0; i < want.length; i++) { worst = Math.max(worst, Math.abs(got[i] - want[i])); peak = Math.max(peak, Math.abs(want[i])); }
+      check('filter/crop 20 -> ' + M + ', fc ' + fc + ' equals direct DFT', got.length === M * M && worst < 1e-5 && peak > 0.05, 'max error ' + worst.toExponential(1) + ' (peak ' + peak.toFixed(3) + ')');
+    }
+    const same = await Projection.filterAndResample(img, N, N, 0);
+    check('no filter and no crop returns the image unchanged', same.every((v, i) => v === img[i]));
+  }
+  {
+    const N = 64, wave = (k) => Float32Array.from({ length: N * N }, (_, i) => Math.cos(2 * Math.PI * k * (i % N) / N));
+    const amp = (a) => Math.max(...a);
+    const low = await Projection.filterAndResample(wave(3), N, N, 10), high = await Projection.filterAndResample(wave(17), N, N, 10), half = await Projection.filterAndResample(wave(10), N, N, 10);
+    check('low-pass keeps low, removes high, halves at the cutoff', Math.abs(amp(low) - 1) < 1e-6 && amp(high) < 1e-6 && Math.abs(amp(half) - 0.5) < 1e-6,
+      amp(low).toFixed(4) + ' / ' + amp(high).toExponential(1) + ' / ' + amp(half).toFixed(4));
+    const g = Float32Array.from({ length: N * N }, (_, i) => Math.exp(-(((i % N) - 40) ** 2 + (((i / N) | 0) - 25) ** 2) / (2 * 4 ** 2)));
+    const M = 40, small = await Projection.filterAndResample(g, N, M, 0);
+    let s = 0, sx = 0, sy = 0;
+    for (let j = 0; j < M; j++) for (let i = 0; i < M; i++) { const v = small[j * M + i]; s += v; sx += v * (i - M / 2); sy += v * (j - M / 2); }
+    check('cropping keeps physical positions about the centre pixel', Math.abs(sx / s * N / M - 8) < 0.01 && Math.abs(sy / s * N / M + 7) < 0.01, '(' + (sx / s * N / M).toFixed(3) + ', ' + (sy / s * N / M).toFixed(3) + ') want (8, -7)');
+    check('cropping keeps pixel values', Math.abs(Math.max(...small) - 1) < 0.02, 'peak ' + Math.max(...small).toFixed(4));
+  }
+  check('box choice: even, >= 16, never above the map box', Projection.chooseBox(96, 0) === 96 && Projection.chooseBox(96, 63) === 64 && Projection.chooseBox(96, 64) === 64 &&
+    Projection.chooseBox(96, 4) === 16 && Projection.chooseBox(96, 500) === 96 && Projection.nativeBox(93, 90, 91) === 94);
+
+  // ------------------------------------------------------------------------------------------------ MRC writer
+  {
+    const M = 6, data = Float32Array.from({ length: M * M }, (_, i) => i * 0.5 - 4), buf = MRC.writeImage(data, M, M, 1.0678, 'view 0,0,1 tFSC 3.1A Å');
+    const p = MRC.parse(buf, 'x'), dv = new DataView(buf), text = (o, n) => String.fromCharCode(...new Uint8Array(buf, o, n));
+    check('written MRC reads back: size, mode, pixel size', p.nx === M && p.ny === M && p.nz === 1 && p.mode === 2 && Math.abs(p.apix - 1.0678) < 1e-6, p.nx + 'x' + p.ny + 'x' + p.nz + ' apix ' + p.apix.toFixed(5));
+    check('written MRC reads back: pixels identical', p.data.every((v, i) => v === data[i]));
+    check('MRC2014 header fields', buf.byteLength === 1024 + 4 * M * M && text(208, 4) === 'MAP ' && dv.getUint8(212) === 0x44 && dv.getInt32(88, true) === 0 && dv.getInt32(92, true) === 0 &&
+      dv.getInt32(108, true) === 20140 && dv.getInt32(36, true) === 1 && Math.abs(dv.getFloat32(48, true) - 1.0678) < 1e-6 && dv.getFloat32(76, true) === -4 && dv.getFloat32(80, true) === 13.5);
+    check('MRC label is ASCII', dv.getInt32(220, true) === 1 && text(224, 80).trim() === 'view 0,0,1 tFSC 3.1A ?');
+  }
+
+  // --------------------------------------------------------------------------------------------- full pipeline
+  {
+    const map = Demo.make(64, 1.5).map, R = viewFromQuat(0.8, -0.4, 0.2, 0.3), cache = {};
+    const base = { apix: 1.5, density: 'contour', level: 0.25, sign: 1, marginA: 4.5, lowpassA: 0, box: 0, invert: false, cache };
+    const run = (extra) => Projection.make(map, R, Object.assign({}, base, extra));
+    const a = await run({}), mask = cache.mask, whole = await run({ density: 'all' }), inv = await run({ invert: true });
+    check('pipeline keeps box and pixel size', a.size === 64 && a.apix === 1.5 && a.data.length === 64 * 64);
+    let cleared = 0;
+    for (let i = 0; i < a.data.length; i++) if (a.data[i] === 0 && whole.data[i] !== 0) cleared++;
+    check('contour mask removes solvent that the whole-map projection keeps', cleared > 300, cleared + ' pixels cleared');
+    check('invert flips the contrast exactly', inv.data.every((v, i) => v === -a.data[i]));
+    check('density the contour encloses is bright', Math.max(...a.data) > -5 * Math.min(...a.data), 'max ' + Math.max(...a.data).toFixed(2) + ' min ' + Math.min(...a.data).toFixed(2));
+    await run({});
+    check('contour mask is reused between views', cache.mask === mask);
+    await run({ level: 0.4 });
+    check('contour mask is rebuilt when the level changes', cache.mask !== mask);
+    const c = await run({ box: 40, lowpassA: 12 });
+    check('smaller box keeps the field of view', c.size === 40 && Math.abs(c.apix * c.size - 96) < 1e-9, c.size + ' px at ' + c.apix + ' A');
+    check('cancelled run returns null', (await Projection.make(Demo.make(160, 1).map, R, Object.assign({}, base, { cache: {}, level: 0.25, cancelled: () => true }))) === null);
+  }
+
+  log(fails ? '\n' + fails + ' FAILED' : '\nALL PASSED');
+  document.title = fails ? 'FAILED' : 'PASSED';
+})().catch((e) => { log('FAIL  uncaught: ' + e.stack); document.title = 'FAILED'; });
+</script>

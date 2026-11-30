@@ -2,7 +2,8 @@
 
 Interactive viewer that maps the **toroidal FSC (tFSC)** from cryoSPARC Orientation Diagnostics onto the
 **viewing direction** of your density map. Rotate the map, change the contour level, and the tool shows the
-tFSC resolution (at FSC 0.143) for the direction you are looking along, updated live.
+tFSC resolution (at FSC 0.143) for the direction you are looking along, updated live. It can also export a
+[2D projection of the current view](#2d-templates-for-particle-picking) as a particle-picking template.
 
 Runs entirely in the browser (WebGL2). Nothing is uploaded and nothing needs installing.
 
@@ -26,6 +27,39 @@ Runs entirely in the browser (WebGL2). Nothing is uploaded and nothing needs ins
 
 Controls: drag = rotate, shift-drag or right-drag = pan, ctrl-drag = roll, wheel = zoom, double-click or `R` = reset,
 arrow keys = rotate (shift = fine), `X` `Y` `Z` = look down that axis (shift = opposite side), `[` `]` = threshold.
+
+## 2D templates for particle picking
+
+The **2D template** panel projects the density map along the axis you are looking down and saves it as an MRC image.
+
+1. Rotate to the view you want (drag, axis keys, atlas click or Best / Worst view) and set the density threshold.
+2. **Make projection** shows a preview. **Export .mrc** saves it. Export always matches the current view and settings:
+   if you changed something since the preview, it projects again first.
+3. In cryoSPARC, run **Import Templates** on the file (leave *Pixel size* empty so it is read from the header), then
+   connect the result to **Template Picker**. Each file holds one view.
+
+| Setting | What it does | Default |
+|---|---|---|
+| Density to project | *Contour + margin* keeps only density near the current contour, which keeps solvent noise out of the projection. *Whole map* keeps everything | Contour + margin |
+| Margin outside contour | Distance from the contour that is kept in full; a 6 Å soft edge (at least 3 voxels) follows | 6 Å |
+| Low-pass filter | Soft-edged filter, half amplitude at this resolution. 0 = off. Filtering templates coarsely limits template bias | 20 Å |
+| Box size | A smaller box is made by Fourier cropping: same field of view, larger pixels. Always even, never above the map box | map box |
+| Map pixel size | Taken from the map header (or the FSC voxel size for a matching box). Editable; required | from file |
+| Dark particle (invert) | Flips the contrast | off |
+
+How the image is made:
+
+- It uses the full-resolution map, along the exact camera axis, with parallel rays (whatever the display *Projection*
+  setting). Pan and zoom are ignored: the template is centred on the map's box centre (voxel N/2).
+- The solvent level (median of the box corners) is subtracted and a soft spherical mask is applied (an ellipsoid for
+  non-cubic maps), so the box corners never show up.
+- Columns run to the right and rows run up, as on screen: looking down z, `image[y][x] = Σz map[z][y][x]`. Nothing is
+  mirrored. Row 0 is the bottom of the view, so a program that draws row 0 at the top will show the image flipped.
+- Output is one float32 image (MRC mode 2) with solvent at 0 and the pixel size in the header.
+- **Contrast:** density enclosed by the contour comes out bright, as in the map. The cryoSPARC guide does not say
+  which contrast imported templates need; bright matches how cryoSPARC shows its own 2D class averages. If the picks
+  land on background, try **Dark particle**. The *Invert contrast* display option is respected too.
+- **Not yet tested with a real cryoSPARC import.** Check the imported template and a few picks before a full run.
 
 ## How the tFSC is computed
 
@@ -71,7 +105,8 @@ front or the back of the map gives the same value.
 ## Files
 
 ```
-index.html, css/, js/       the app (js/tfsc.js = tFSC maths, js/render.js = GPU isosurface, js/mrc.js = MRC reader)
+index.html, css/, js/       the app (js/tfsc.js = tFSC maths, js/render.js = GPU isosurface,
+                            js/project.js = 2D templates, js/mrc.js = MRC reader / writer)
 dist/tfsc_viewer.html       single-file build (python tools/build_single_file.py)
 demo/                       synthetic 96^3 map + 3D FSC (python tools/tfsc_reference.py demo demo)
 tools/tfsc_reference.py     demo-data generator + brute-force per-voxel tFSC reference (numpy only)
@@ -91,6 +126,9 @@ python -m http.server 8765
 - `http://localhost:8765/tests/accuracy_test.html`: the binned implementation against the exact per-voxel reference for
   all 1536 directions (median error 0.5 %, 90th percentile 2.5 %).
 - `http://localhost:8765/tests/core_test.html`: spot checks and timings.
+- `http://localhost:8765/tests/project_test.html`: 2D templates: exact voxel sums for axis views (even, odd and
+  non-cubic boxes), blob positions and handedness for random views, the contour mask against brute force, filtering and
+  cropping against a direct 2D DFT, and the MRC writer (45 checks).
 
 Regenerate the reference table with `python tools/tfsc_reference.py table demo/demo_3dfsc.mrc tests/ref_table.csv`.
 

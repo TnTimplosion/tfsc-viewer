@@ -108,5 +108,29 @@
     };
   }
 
-  global.MRC = { parse: parseMRC, statistics };
+  /** Serialise one 2D image (float32, x fastest, row 0 = y origin) as a little-endian MRC2014 file. */
+  function writeImage(data, nx, ny, apix, label) {
+    if (data.length !== nx * ny) throw new Error('Image data does not match ' + nx + '×' + ny + '.');
+    const buf = new ArrayBuffer(1024 + 4 * data.length), dv = new DataView(buf);
+    const i32 = (o, v) => dv.setInt32(o, v, true), f32 = (o, v) => dv.setFloat32(o, v, true);
+    const text = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+    const st = statistics(data);
+    i32(0, nx); i32(4, ny); i32(8, 1); i32(12, 2);                      // one section, mode 2 = float32
+    i32(28, nx); i32(32, ny); i32(36, 1);                              // sampling grid
+    f32(40, nx * apix); f32(44, ny * apix); f32(48, apix);             // cell in Angstrom: this carries the pixel size
+    f32(52, 90); f32(56, 90); f32(60, 90);
+    i32(64, 1); i32(68, 2); i32(72, 3);                                // columns = x, rows = y
+    f32(76, st.min); f32(80, st.max); f32(84, st.mean);
+    i32(88, 0);                                                        // space group 0: image or image stack
+    i32(108, 20140);                                                   // MRC2014
+    text(208, 'MAP ');
+    dv.setUint8(212, 0x44); dv.setUint8(213, 0x44);                    // little endian
+    f32(216, st.std);
+    const note = String(label || '').replace(/[^\x20-\x7e]/g, '?').slice(0, 80);
+    if (note) { i32(220, 1); text(224, note.padEnd(80, ' ')); }
+    for (let i = 0; i < data.length; i++) f32(1024 + 4 * i, data[i]);
+    return buf;
+  }
+
+  global.MRC = { parse: parseMRC, statistics, writeImage };
 })(typeof window !== 'undefined' ? window : globalThis);

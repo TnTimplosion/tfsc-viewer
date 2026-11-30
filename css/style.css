@@ -125,6 +125,18 @@ canvas#atlas { cursor: crosshair; border-radius: 6px; }
 .legend span { display: inline-flex; align-items: center; gap: 6px; }
 .legend i { display: inline-block; width: 16px; height: 0; border-top: 2px solid; }
 
+.tpl-preview { position: relative; width: 220px; max-width: 100%; aspect-ratio: 1; margin: 0 auto; background: var(--plane); border: 1px solid var(--grid); border-radius: 6px; overflow: hidden; }
+.tpl-preview canvas { display: block; width: 100%; height: 100%; }
+.tpl-preview canvas.stale { opacity: 0.4; }
+#tplEmpty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 12px; }
+.tpl-status { margin: 6px 0 10px; }
+#tplStale { position: absolute; left: 8px; right: 8px; top: 8px; margin: 0; pointer-events: none; }   /* overlaid, so the controls never jump */
+.tpl-help { margin-top: 8px; }
+.tpl-help b { color: var(--ink-2); font-weight: 500; }
+button:disabled { opacity: 0.45; cursor: default; }
+button:disabled:hover { background: var(--surface-2); }
+input:disabled { opacity: 0.45; }
+
 details.table-view { margin-top: 8px; color: var(--ink-2); }
 details.table-view summary { cursor: pointer; color: var(--muted); }
 table { width: 100%; border-collapse: collapse; margin-top: 6px; font-variant-numeric: tabular-nums; font-size: 12px; }

@@ -105,6 +105,35 @@
     </section>
 
     <section>
+      <h2>2D template for particle picking</h2>
+      <div class="tpl-preview">
+        <canvas id="tplCanvas" width="440" height="440" aria-label="Projection of the map along the view"></canvas>
+        <div id="tplEmpty">No projection yet</div>
+        <div id="tplStale" class="msg err" hidden>View or settings changed. Export uses the current view.</div>
+      </div>
+      <div id="tplStatus" class="info tpl-status">Rotate the map to the view you want, then make a projection.</div>
+      <div class="grid">
+        <label for="tplDensity">Density to project</label>
+        <select id="tplDensity"><option value="contour" selected>Contour + margin</option><option value="all">Whole map</option></select>
+        <label for="tplMargin">Margin outside contour (&Aring;)</label>
+        <input id="tplMargin" type="number" value="6" min="0" step="1">
+        <label for="tplLowpass">Low-pass filter (&Aring;, 0 = off)</label>
+        <input id="tplLowpass" type="number" value="20" min="0" step="1">
+        <label for="tplBox">Box size (px)</label>
+        <input id="tplBox" type="number" min="16" step="2" placeholder="same as map">
+        <label for="tplApix">Map pixel size (&Aring;)</label>
+        <input id="tplApix" type="number" min="0.05" step="0.001" placeholder="required">
+        <label for="tplInvert">Dark particle (invert)</label>
+        <input id="tplInvert" type="checkbox">
+      </div>
+      <div class="row buttons">
+        <button id="tplMake">Make projection</button>
+        <button id="tplSave">Export .mrc</button>
+      </div>
+      <div class="info tpl-help">In cryoSPARC, load the file with <b>Import Templates</b> and connect it to <b>Template Picker</b>.</div>
+    </section>
+
+    <section>
       <h2>tFSC settings</h2>
       <div class="grid">
         <label for="cutoff">FSC cutoff</label>
@@ -165,6 +194,7 @@
 <script src="js/mrc.js"></script>
 <script src="js/tfsc.js"></script>
 <script src="js/demo.js"></script>
+<script src="js/project.js"></script>
 <script src="js/render.js"></script>
 <script src="js/plots.js"></script>
 <script src="js/app.js"></script>

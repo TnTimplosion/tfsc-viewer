@@ -53,7 +53,8 @@
     'empty', 'busy', 'busyText', 'busyBar', 'dropOverlay', 'stage', 'mapFile', 'fscFile', 'mapInfo', 'fscInfo', 'fileMsg', 'demoBtn', 'demoBtn2',
     'level', 'levelNum', 'hist', 'histInfo', 'atlas', 'atlasTip', 'cbarMin', 'cbarMax', 'bestBtn', 'worstBtn', 'exportBtn', 'legend', 'curve', 'curveTip',
     'tableBody', 'cutoff', 'theta', 'phiInfo', 'nDirs', 'layout', 'fscApix', 'settingsInfo', 'shellMode', 'shellAlpha', 'proj', 'surfColor', 'invert',
-    'ires', 'quality', 'resetBtn', 'shotBtn', 'gpu', 'gpuInfo']) el[id] = $(id);
+    'ires', 'quality', 'resetBtn', 'shotBtn', 'gpu', 'gpuInfo', 'tplCanvas', 'tplEmpty', 'tplStale', 'tplStatus', 'tplDensity', 'tplMargin',
+    'tplLowpass', 'tplBox', 'tplApix', 'tplInvert', 'tplMake', 'tplSave']) el[id] = $(id);
 
   // ------------------------------------------------------------------------------------------------ messages
   function message(text, isErr) {
@@ -107,6 +108,7 @@
     drawScene(interacting || anim ? interactiveScale() : 1);
     updateReadout();
     drawHud();
+    updateTemplateStale();
     if (anim) { interacting = true; clearTimeout(idleTimer); idleTimer = setTimeout(() => { interacting = false; dirty = true; schedule(); }, 160); schedule(); }
   }
 
@@ -228,6 +230,7 @@
     el.mapInfo.title = el.mapInfo.textContent; el.mapInfo.classList.add('ok');
     if (!m.apixValid) message('The map header has no usable pixel size; resolution values use the FSC voxel size below.', true);
     syncApixDefault();
+    resetTemplate();
     fitView();
     updateEmpty();
   }
@@ -250,6 +253,7 @@
     S.fscApix = useMap ? S.map.apix : S.fsc.apix;
     S.apixSource = useMap ? 'from the map header' : S.fsc.apixValid ? 'from the FSC header' : 'not in any header: set it';
     el.fscApix.value = S.fscApix.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
+    syncTemplateApix();
     updateSettingsInfo();
     if (S.curves) updateResolutions();
   }
@@ -453,6 +457,143 @@
     });
   }
 
+  // -------------------------------------------------------------------------------------------- 2D template
+  const T = { result: null, working: false, apixAuto: NaN, apixEdited: false, cache: {} };
+
+  function tplStatus(text, isErr) {
+    el.tplStatus.textContent = text;
+    el.tplStatus.className = 'tpl-status ' + (isErr ? 'msg err' : 'info');
+  }
+
+  /** A new map: the old projection, its mask and a hand-typed pixel size no longer apply. */
+  function resetTemplate() {
+    T.result = null; T.cache = {}; T.apixEdited = false;
+    el.tplCanvas.getContext('2d').clearRect(0, 0, el.tplCanvas.width, el.tplCanvas.height);
+    el.tplEmpty.hidden = false;
+    el.tplBox.placeholder = 'map box: ' + Projection.nativeBox(S.map.nx, S.map.ny, S.map.nz);
+    tplStatus('Rotate the map to the view you want, then make a projection.');
+    syncTemplateApix();
+    updateTemplateControls();
+  }
+
+  /** Pixel size of the map: its own header, else the FSC voxel size when the two boxes match. */
+  function syncTemplateApix() {
+    if (!T.apixEdited) {
+      const sameBox = S.map && S.fsc && S.map.nx === S.fsc.nx;
+      T.apixAuto = !S.map ? NaN : S.map.apixValid ? S.map.apix : sameBox && (S.apixEdited || S.fsc.apixValid) ? S.fscApix : NaN;
+      el.tplApix.value = T.apixAuto > 0 ? String(+T.apixAuto.toFixed(4)) : '';
+    }
+    updateTemplateStale();
+  }
+
+  function templateSettings() {
+    const num = (input) => Math.max(0, parseFloat(input.value) || 0);
+    return {
+      R: qmat(V.q), apix: T.apixEdited ? parseFloat(el.tplApix.value) : T.apixAuto, density: el.tplDensity.value,
+      level: S.level, sign: el.invert.checked ? -1 : 1, marginA: num(el.tplMargin), lowpassA: num(el.tplLowpass),
+      box: num(el.tplBox), invert: el.tplInvert.checked,
+    };
+  }
+  /** Changes whenever the projection would. Pan and zoom are not in it: the template is centred on the box. */
+  function templateKey(o) {
+    const contour = o.density === 'contour';
+    return [o.R.map((v) => Math.round(v * 1e5)), o.apix, o.density, contour ? o.level : '', contour ? o.marginA : '', o.sign, o.lowpassA, o.box, o.invert].join('|');
+  }
+
+  function updateTemplateStale() {
+    const stale = !!T.result && T.result.key !== templateKey(templateSettings());
+    el.tplStale.hidden = !stale;
+    el.tplCanvas.classList.toggle('stale', stale);
+  }
+  function updateTemplateControls() {
+    el.tplMake.disabled = el.tplSave.disabled = !S.map || T.working;
+    el.tplMargin.disabled = el.tplDensity.value !== 'contour';
+  }
+
+  async function makeTemplate() {
+    if (!S.map || T.working) return null;
+    const o = templateSettings();
+    if (!(o.apix > 0)) { tplStatus('Enter the map pixel size first: cryoSPARC needs it to scale the template.', true); el.tplApix.focus(); return null; }
+    const map = S.map, key = templateKey(o), d = [o.R[6], o.R[7], o.R[8]];
+    const view = { d, az: Math.atan2(d[1], d[0]) / DEG, el: Math.asin(clamp(d[2], -1, 1)) / DEG, tfsc: null };
+    if (S.evaluate && S.summary) {
+      const curve = new Float32Array(S.bins.S);
+      S.evaluate(d[0], d[1], d[2], S.sinPhi, curve);
+      view.tfsc = TFSC.findCrossing(curve, 0, S.bins.S, S.cutoff, S.fsc.nx, S.fscApix);
+    }
+    T.working = true; updateTemplateControls(); tplStatus('Projecting…');
+    try {
+      const out = await Projection.make(map, o.R, Object.assign({}, o, {
+        cache: T.cache, cancelled: () => S.map !== map,
+        onProgress: (label, f) => tplStatus(label + '… ' + Math.round(f * 100) + '%'),
+      }));
+      if (!out || S.map !== map) return null;
+      T.result = Object.assign(out, { key, view, lowpassA: o.lowpassA, boxAsked: o.box });
+      drawTemplate(T.result);
+      tplStatus(describeTemplate(T.result));
+      return T.result;
+    } catch (e) { tplStatus(e.message, true); console.error(e); return null; }
+    finally { T.working = false; updateTemplateControls(); updateTemplateStale(); }
+  }
+
+  const filtered = (t) => t.lowpassA > 2 * t.apix;           // a finer low-pass than Nyquist does nothing
+
+  function describeTemplate(t) {
+    const v = t.view, parts = [t.size + ' px box', t.apix.toFixed(3) + ' Å/px (' + Math.round(t.size * t.apix) + ' Å)',
+      filtered(t) ? 'low-pass ' + t.lowpassA + ' Å' : 'detail to ' + fmtRes(2 * t.apix) + ' Å (Nyquist)',
+      'from az ' + sgn(v.az, 1) + '°, el ' + sgn(v.el, 1) + '°'];
+    if (v.tfsc) parts.push('tFSC ' + (v.tfsc.status === 1 ? '≤ ' : '') + fmtRes(v.tfsc.res) + ' Å');
+    let text = parts.join(' · ') + '.';
+    if (t.boxAsked && t.boxAsked !== t.size) text += ' Box changed from ' + t.boxAsked + ': it must be even, at least 16 and no larger than ' + t.mapBox + '.';
+    if (filtered(t) && t.lowpassA > t.size * t.apix / 4) text += ' This low-pass is very coarse for the box.';
+    return text;
+  }
+
+  function drawTemplate(t) {
+    const M = t.size, cv = el.tplCanvas, ctx = cv.getContext('2d');
+    let lo = Infinity, hi = -Infinity;
+    for (const v of t.data) { if (v < lo) lo = v; if (v > hi) hi = v; }
+    const span = hi - lo || 1, img = new ImageData(M, M);
+    for (let j = 0; j < M; j++) for (let i = 0; i < M; i++) {
+      const g = (t.data[(M - 1 - j) * M + i] - lo) / span * 255, p = 4 * (j * M + i);   // data row 0 is the bottom of the view
+      img.data[p] = img.data[p + 1] = img.data[p + 2] = g; img.data[p + 3] = 255;
+    }
+    const tmp = document.createElement('canvas'); tmp.width = tmp.height = M;
+    tmp.getContext('2d').putImageData(img, 0, 0);
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(tmp, 0, 0, cv.width, cv.height);
+    // scale bar
+    const boxA = M * t.apix, bar = [1000, 500, 200, 100, 50, 20, 10, 5, 2, 1].find((v) => v <= boxA / 3) || 1, len = bar / boxA * cv.width;
+    ctx.font = '600 22px system-ui, "Segoe UI", sans-serif'; ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(12, cv.height - 62, Math.max(len, ctx.measureText(bar + ' Å').width) + 20, 50);
+    ctx.fillStyle = '#ffffff'; ctx.fillText(bar + ' Å', 22, cv.height - 34); ctx.fillRect(22, cv.height - 25, len, 5);
+    el.tplEmpty.hidden = true;
+  }
+
+  /** Export always matches the current view and settings: an out-of-date preview is recomputed first. */
+  async function exportTemplate() {
+    let t = T.result;
+    if (!t || t.key !== templateKey(templateSettings())) t = await makeTemplate();
+    if (!t) return;
+    const v = t.view;
+    const label = 'tFSC viewer view ' + v.d.map((x) => x.toFixed(3)).join(',') + (v.tfsc ? ' tFSC ' + fmtRes(v.tfsc.res) + 'A' : '') + (filtered(t) ? ' LP ' + t.lowpassA + 'A' : '');
+    const name = 'template_az' + Math.round(v.az) + '_el' + Math.round(v.el) + '_' + t.size + 'px_' + t.apix.toFixed(3) + 'Apx.mrc';
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([MRC.writeImage(t.data, t.size, t.size, t.apix, label)], { type: 'application/octet-stream' }));
+    a.download = name;
+    a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    tplStatus('Saved ' + name + ' · ' + describeTemplate(t));
+  }
+
+  function bindTemplate() {
+    el.tplMake.addEventListener('click', makeTemplate);
+    el.tplSave.addEventListener('click', exportTemplate);
+    el.tplApix.addEventListener('input', () => { T.apixEdited = true; updateTemplateStale(); });
+    el.tplApix.addEventListener('change', () => { if (el.tplApix.value === '') { T.apixEdited = false; syncTemplateApix(); } });
+    for (const id of ['tplDensity', 'tplMargin', 'tplLowpass', 'tplBox', 'tplInvert']) el[id].addEventListener('input', () => { updateTemplateControls(); updateTemplateStale(); });
+    updateTemplateControls();
+  }
+
   // --------------------------------------------------------------------------------------- atlas + chart UI
   function bindAtlas() {
     const cv = el.atlas;
@@ -524,7 +665,7 @@
     el.layout.addEventListener('change', () => { S.layoutChoice = el.layout.value; runAnalysis({ rebin: true }); });
     el.fscApix.addEventListener('input', debounce(() => {
       const v = parseFloat(el.fscApix.value);
-      if (v > 0) { S.fscApix = v; S.apixEdited = true; S.apixSource = 'entered by hand'; updateSettingsInfo(); updateResolutions(); }
+      if (v > 0) { S.fscApix = v; S.apixEdited = true; S.apixSource = 'entered by hand'; syncTemplateApix(); updateSettingsInfo(); updateResolutions(); }
     }, 250));
     for (const id of ['shellMode', 'shellAlpha', 'proj', 'surfColor', 'invert', 'quality']) el[id].addEventListener('input', () => requestDraw());
     el.resetBtn.addEventListener('click', fitView);
@@ -637,7 +778,7 @@
         message('Could not start the 3D view with that GPU setting (' + e.message + '). Kept the previous one.', true);
       }
     });
-    bindPointer(); bindAtlas(); bindSettings(); bindDrop();
+    bindPointer(); bindAtlas(); bindSettings(); bindTemplate(); bindDrop();
     el.mapFile.onchange = () => { if (el.mapFile.files[0]) loadOne(el.mapFile.files[0], 'map'); el.mapFile.value = ''; };
     el.fscFile.onchange = () => { if (el.fscFile.files[0]) loadOne(el.fscFile.files[0], 'fsc'); el.fscFile.value = ''; };
     el.demoBtn.onclick = el.demoBtn2.onclick = loadDemo;
@@ -650,6 +791,6 @@
     else if (q.get('map') || q.get('fsc')) loadUrl(q.get('map'), q.get('fsc'));
   }
 
-  window.tfscViewer = { S, V, lookFrom, setLevel, fitView, requestDraw, qmat, loadDemo, loadUrl, loadFiles, loadOne, updateReadout, drawScene, frame, attachRenderer, get anim() { return anim; }, TFSC, get renderer() { return renderer; } };
+  window.tfscViewer = { S, V, T, lookFrom, setLevel, fitView, requestDraw, qmat, loadDemo, loadUrl, loadFiles, loadOne, updateReadout, drawScene, frame, attachRenderer, makeTemplate, exportTemplate, templateSettings, get anim() { return anim; }, TFSC, get renderer() { return renderer; } };
   boot();
 })();
